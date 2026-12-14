@@ -90,13 +90,13 @@ public sealed class GitHubRepositoriesTagsUtil : IGitHubRepositoriesTagsUtil
 
         GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken).NoSync();
 
-        var result = new List<Tag>();
+        List<Tag>? result = null;
         var page = 1;
 
+        var endpoint = client.Repos[owner][repo].Tags;
         while (true)
         {
-            List<Tag>? tags = await client.Repos[owner][repo]
-                                          .Tags.GetAsync(requestConfiguration =>
+            List<Tag>? tags = await endpoint.GetAsync(requestConfiguration =>
                                           {
                                               requestConfiguration.QueryParameters.Page = page;
                                               requestConfiguration.QueryParameters.PerPage = 100;
@@ -108,7 +108,8 @@ public sealed class GitHubRepositoriesTagsUtil : IGitHubRepositoriesTagsUtil
 
             if (tags != null)
             {
-                result.AddRange(tags);
+                if (result == null) result = tags;
+                else result.AddRange(tags);
             }
 
             if (tags?.Count < 100)
@@ -117,7 +118,7 @@ public sealed class GitHubRepositoriesTagsUtil : IGitHubRepositoriesTagsUtil
             page++;
         }
 
-        return result;
+        return result ?? [];
     }
 
     public async ValueTask<GitTag> GetTagDetails(string owner, string repo, string tagName, CancellationToken cancellationToken = default)
