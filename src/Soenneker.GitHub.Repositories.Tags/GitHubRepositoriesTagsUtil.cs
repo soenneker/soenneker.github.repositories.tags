@@ -1,9 +1,11 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Kiota.Abstractions;
 using Soenneker.Extensions.String;
 using Soenneker.Extensions.Task;
 using Soenneker.Extensions.ValueTask;
 using Soenneker.GitHub.ClientUtil.Abstract;
 using Soenneker.GitHub.OpenApiClient;
+using Soenneker.GitHub.OpenApiClient.Repos.Item.Item.Tags;
 using Soenneker.GitHub.OpenApiClient.Models;
 using Soenneker.GitHub.Repositories.Tags.Abstract;
 using System;
@@ -27,34 +29,52 @@ public sealed class GitHubRepositoriesTagsUtil : IGitHubRepositoriesTagsUtil
 
     public async ValueTask<bool> DoesTagExist(string owner, string repo, string tagName, CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Checking if tag {TagName} exists in {Owner}/{Repo}...", tagName, owner, repo);
+        GitHubRepositoriesTagsLog.Exists(_logger, tagName, owner, repo, null);
 
-        IReadOnlyList<Tag> tags = await GetAll(owner, repo, cancellationToken).NoSync();
+        GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken).NoSync();
+        return await ContainsTag(client.Repos[owner][repo].Tags, tagName, cancellationToken).NoSync();
+    }
 
-        for (var i = 0; i < tags.Count; i++)
+    private static async ValueTask<bool> ContainsTag(TagsRequestBuilder endpoint, string tagName, CancellationToken cancellationToken)
+    {
+        var page = 1;
+        Action<RequestConfiguration<TagsRequestBuilder.TagsRequestBuilderGetQueryParameters>> configurePage = config =>
         {
-            Tag tag = tags[i];
+            config.QueryParameters.Page = page;
+            config.QueryParameters.PerPage = 100;
+        };
 
-            if (string.Equals(tag.Name, tagName, StringComparison.Ordinal))
-                return true;
+        while (true)
+        {
+            List<Tag>? tags = await endpoint.GetAsync(configurePage, cancellationToken).NoSync();
+            if (tags is null)
+                return false;
+
+            foreach (Tag tag in tags)
+                if (string.Equals(tag.Name, tagName, StringComparison.Ordinal))
+                    return true;
+
+            if (tags.Count < 100)
+                return false;
+
+            page++;
         }
-
-        return false;
     }
 
     public async ValueTask Create(string owner, string repo, string tagName, CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Creating tag {TagName} in {Owner}/{Repo}...", tagName, owner, repo);
+        GitHubRepositoriesTagsLog.Create(_logger, tagName, owner, repo, null);
 
         GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken);
 
-        FullRepository? repoInfo = await client.Repos[owner][repo].GetAsync(cancellationToken: cancellationToken).NoSync();
+        var repository = client.Repos[owner][repo];
+        FullRepository? repoInfo = await repository.GetAsync(cancellationToken: cancellationToken).NoSync();
 
         if (repoInfo?.DefaultBranch == null)
             throw new InvalidOperationException("GitHub did not return the repository's default branch.");
 
         BranchWithProtection? branch =
-            await client.Repos[owner][repo].Branches[repoInfo.DefaultBranch].GetAsync(cancellationToken: cancellationToken).NoSync();
+            await repository.Branches[repoInfo.DefaultBranch].GetAsync(cancellationToken: cancellationToken).NoSync();
         string? latestCommitSha = branch?.Commit?.Sha;
 
         if (latestCommitSha == null)
@@ -69,7 +89,8 @@ public sealed class GitHubRepositoriesTagsUtil : IGitHubRepositoriesTagsUtil
             Type = GitCreateTagRequestType.Commit
         };
 
-        GitTag? createdTag = await client.Repos[owner][repo].Git.Tags.PostAsync(tagBody, cancellationToken: cancellationToken).NoSync();
+        var git = repository.Git;
+        GitTag? createdTag = await git.Tags.PostAsync(tagBody, cancellationToken: cancellationToken).NoSync();
 
         if (createdTag?.Sha == null)
             throw new InvalidOperationException("GitHub did not return the created annotated tag's SHA.");
@@ -81,12 +102,12 @@ public sealed class GitHubRepositoriesTagsUtil : IGitHubRepositoriesTagsUtil
             Sha = createdTag.Sha
         };
 
-        await client.Repos[owner][repo].Git.Refs.PostAsync(refBody, cancellationToken: cancellationToken).NoSync();
+        await git.Refs.PostAsync(refBody, cancellationToken: cancellationToken).NoSync();
     }
 
     public async ValueTask<IReadOnlyList<Tag>> GetAll(string owner, string repo, CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Getting all tags for {Owner}/{Repo}...", owner, repo);
+        GitHubRepositoriesTagsLog.GetAll(_logger, owner, repo, null);
 
         GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken).NoSync();
 
@@ -94,25 +115,24 @@ public sealed class GitHubRepositoriesTagsUtil : IGitHubRepositoriesTagsUtil
         var page = 1;
 
         var endpoint = client.Repos[owner][repo].Tags;
+        Action<RequestConfiguration<TagsRequestBuilder.TagsRequestBuilderGetQueryParameters>> configurePage = config =>
+        {
+            config.QueryParameters.Page = page;
+            config.QueryParameters.PerPage = 100;
+        };
+
         while (true)
         {
-            List<Tag>? tags = await endpoint.GetAsync(requestConfiguration =>
-                                          {
-                                              requestConfiguration.QueryParameters.Page = page;
-                                              requestConfiguration.QueryParameters.PerPage = 100;
-                                          }, cancellationToken)
+            List<Tag>? tags = await endpoint.GetAsync(configurePage, cancellationToken)
                                           .NoSync();
 
             if (tags is null || tags.Count == 0)
                 break;
 
-            if (tags != null)
-            {
-                if (result == null) result = tags;
-                else result.AddRange(tags);
-            }
+            if (result == null) result = tags;
+            else result.AddRange(tags);
 
-            if (tags?.Count < 100)
+            if (tags.Count < 100)
                 break;
 
             page++;
@@ -123,36 +143,28 @@ public sealed class GitHubRepositoriesTagsUtil : IGitHubRepositoriesTagsUtil
 
     public async ValueTask<GitTag> GetTagDetails(string owner, string repo, string tagName, CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Getting details for tag {TagName} in {Owner}/{Repo}...", tagName, owner, repo);
+        GitHubRepositoriesTagsLog.Details(_logger, tagName, owner, repo, null);
 
         GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken).NoSync();
 
-        IReadOnlyList<Tag> tags = await GetAll(owner, repo, cancellationToken).NoSync();
+        var repository = client.Repos[owner][repo];
+        if (!await ContainsTag(repository.Tags, tagName, cancellationToken).NoSync())
+            throw new InvalidOperationException($"Tag '{tagName}' does not exist in repository '{owner}/{repo}'.");
 
-        for (var i = 0; i < tags.Count; i++)
-        {
-            Tag tag = tags[i];
+        var git = repository.Git;
+        GitRef? reference = await git.Ref["tags/" + tagName].GetAsync(cancellationToken: cancellationToken).NoSync();
+        string? tagSha = reference?.Object?.Sha;
 
-            if (string.Equals(tag.Name, tagName, StringComparison.Ordinal))
-            {
-                // Get the tag reference (use .Git.Ref not .Git.Refs)
-                GitRef? reference = await client.Repos[owner][repo].Git.Ref["tags/" + tagName].GetAsync(cancellationToken: cancellationToken).NoSync();
-                string? tagSha = reference?.Object?.Sha;
+        if (tagSha == null)
+            throw new InvalidOperationException($"GitHub did not return the object SHA for tag '{tagName}'.");
 
-                if (tagSha == null)
-                    throw new InvalidOperationException($"GitHub did not return the object SHA for tag '{tagName}'.");
-
-                GitTag? gitTag = await client.Repos[owner][repo].Git.Tags[tagSha].GetAsync(cancellationToken: cancellationToken).NoSync();
-                return gitTag ?? throw new InvalidOperationException($"GitHub did not return details for annotated tag '{tagName}'.");
-            }
-        }
-
-        throw new InvalidOperationException($"Tag '{tagName}' does not exist in repository '{owner}/{repo}'.");
+        GitTag? gitTag = await git.Tags[tagSha].GetAsync(cancellationToken: cancellationToken).NoSync();
+        return gitTag ?? throw new InvalidOperationException($"GitHub did not return details for annotated tag '{tagName}'.");
     }
 
     public async ValueTask Delete(string owner, string repo, string tagName, CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Deleting tag {TagName} from {Owner}/{Repo}...", tagName, owner, repo);
+        GitHubRepositoriesTagsLog.Delete(_logger, tagName, owner, repo, null);
 
         // First, ensure the tag exists
         bool exists = await DoesTagExist(owner, repo, tagName, cancellationToken).NoSync();
@@ -168,30 +180,31 @@ public sealed class GitHubRepositoriesTagsUtil : IGitHubRepositoriesTagsUtil
 
     public async ValueTask<GitCommit> GetTagCommit(string owner, string repo, string tagName, CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Getting commit for tag {TagName} in {Owner}/{Repo}...", tagName, owner, repo);
+        GitHubRepositoriesTagsLog.Commit(_logger, tagName, owner, repo, null);
 
         GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken).NoSync();
 
+        var git = client.Repos[owner][repo].Git;
         // Get the tag reference (use .Git.Ref not .Git.Refs)
-        GitRef? reference = await client.Repos[owner][repo].Git.Ref["tags/" + tagName].GetAsync(cancellationToken: cancellationToken).NoSync();
+        GitRef? reference = await git.Ref["tags/" + tagName].GetAsync(cancellationToken: cancellationToken).NoSync();
         string? tagSha = reference?.Object?.Sha;
 
         if (tagSha == null)
             throw new InvalidOperationException($"GitHub did not return the object SHA for tag '{tagName}'.");
 
-        GitTag? tag = await client.Repos[owner][repo].Git.Tags[tagSha].GetAsync(cancellationToken: cancellationToken).NoSync();
+        GitTag? tag = await git.Tags[tagSha].GetAsync(cancellationToken: cancellationToken).NoSync();
         string? commitSha = tag?.Object?.Sha;
 
         if (commitSha == null)
             throw new InvalidOperationException($"GitHub did not return the commit SHA for annotated tag '{tagName}'.");
 
-        GitCommit? commit = await client.Repos[owner][repo].Git.Commits[commitSha].GetAsync(cancellationToken: cancellationToken).NoSync();
+        GitCommit? commit = await git.Commits[commitSha].GetAsync(cancellationToken: cancellationToken).NoSync();
         return commit ?? throw new InvalidOperationException($"GitHub did not return the commit for annotated tag '{tagName}'.");
     }
 
     public async ValueTask<CommitComparison> Compare(string owner, string repo, string baseTag, string headTag, CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Comparing tags {BaseTag} and {HeadTag} in {Owner}/{Repo}...", baseTag, headTag, owner, repo);
+        GitHubRepositoriesTagsLog.Compare(_logger, baseTag, headTag, owner, repo, null);
 
         GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken).NoSync();
 
@@ -220,12 +233,11 @@ public sealed class GitHubRepositoriesTagsUtil : IGitHubRepositoriesTagsUtil
                 continue;
 
             // Strip leading 'v' if present
-            if (name.StartsWithIgnoreCase("v"))
-                name = name[1..];
+            ReadOnlySpan<char> version = name.StartsWithIgnoreCase("v") ? name.AsSpan(1) : name.AsSpan();
 
             // Parse into System.Version (handles 1, 1.2, 1.2.3, 1.2.3.4)
-            if (!Version.TryParse(name, out Version? v))
-                continue; // ignore tags that aren�t simple semver strings
+            if (!Version.TryParse(version, out Version? v))
+                continue; // ignore tags that are not simple semver strings
 
             if (best is null || v > best)
             {
